@@ -136,7 +136,7 @@ sendTo('wattcycle.0', 'scan', { duration: 8000 }, res => console.log(res.devices
 -->
 
 ### **WORK IN PROGRESS**
-* (@GermanBluefox) New option **BLE source**: the batteries can be read through the ble-gateway adapter, so wattcycle can share one Bluetooth controller with other BLE adapters
+* (@GermanBluefox) New option **BLE source**: the batteries can be read through the ble-gateway adapter, so wattcycle can share one Bluetooth controller with other BLE adapters. A connect that fails while the link is being set up is retried once right away
 * (@GermanBluefox) Fixed: the Bluetooth adapter configured by MAC was sometimes not found (HCI sockets were closed twice)
 * (@GermanBluefox) Added the short form of the web component manifests (tag, name, icon, size) to `common.webComponents`, so that hosts like Aura can list the components before the adapter is installed; the build writes it with `iob-web-components sync-io-package`
 

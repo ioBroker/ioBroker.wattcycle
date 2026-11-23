@@ -19,6 +19,17 @@ import {
 const DISCOVER_TIMEOUT_MS = 15000;
 const CONNECT_TIMEOUT_MS = 15000;
 
+// Connect errors where the controller lost the link while setting it up
+// (HCI 0x02 / 0x3E). They are common with cheap USB dongles and batteries at
+// the edge of the range, and a second attempt usually succeeds.
+const RETRYABLE_CONNECT_ERROR = /Unknown Connection Identifier|Disconnected \d+|Connection Failed to be Established/i;
+const RETRY_DELAY_MS = 500;
+// Retry only if the first attempt failed this fast, so both attempts and the
+// read fit into READ_BATTERY_BUDGET_MS.
+const RETRY_WITHIN_MS = 20000;
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
 interface AdapterLike {
     subscribeForeignStatesAsync(pattern: string): Promise<void>;
     getForeignStateAsync(id: string): Promise<{ val: unknown } | null | undefined>;
@@ -160,23 +171,41 @@ export class GatewayBle implements BatteryBle {
     }
 
     private async readOne(mac: string): Promise<BatteryReadResult> {
-        this.log.debug(`Connecting to ${mac} via ${this.gateway}...`);
-        let conn: BleGattConnection;
-        try {
-            conn = await this.client.gattConnect(mac, {
-                discoverTimeoutMs: DISCOVER_TIMEOUT_MS,
-                connectTimeoutMs: CONNECT_TIMEOUT_MS,
-            });
-        } catch (e) {
-            const msg = (e as Error).message || String(e);
-            // Same wording as the direct mode, so the states look alike.
-            throw new Error(/not seen within/.test(msg) ? 'Battery not seen during scan' : msg);
-        }
+        const conn = await this.connect(mac);
         try {
             return await readLink(gatewayLink(conn), mac, this.log);
         } finally {
             await conn.disconnect();
         }
+    }
+
+    // Connect through the gateway; a connect that failed while the link was
+    // being set up is tried once more.
+    private async connect(mac: string): Promise<BleGattConnection> {
+        const started = Date.now();
+        this.log.debug(`Connecting to ${mac} via ${this.gateway}...`);
+        try {
+            return await this.gattConnect(mac);
+        } catch (e) {
+            const msg = errorText(e);
+            if (this.stopped || !RETRYABLE_CONNECT_ERROR.test(msg) || Date.now() - started > RETRY_WITHIN_MS) {
+                throw mapConnectError(msg);
+            }
+            this.log.debug(`Connect to ${mac} failed (${msg}) — retrying`);
+        }
+        await sleep(RETRY_DELAY_MS);
+        try {
+            return await this.gattConnect(mac);
+        } catch (e) {
+            throw mapConnectError(errorText(e));
+        }
+    }
+
+    private gattConnect(mac: string): Promise<BleGattConnection> {
+        return this.client.gattConnect(mac, {
+            discoverTimeoutMs: DISCOVER_TIMEOUT_MS,
+            connectTimeoutMs: CONNECT_TIMEOUT_MS,
+        });
     }
 
     private setAlive(alive: boolean): void {
@@ -187,4 +216,13 @@ export class GatewayBle implements BatteryBle {
             waiters.forEach(w => w());
         }
     }
+}
+
+function errorText(e: unknown): string {
+    return (e instanceof Error ? e.message : '') || String(e);
+}
+
+// Same wording as the direct mode, so the states look alike.
+function mapConnectError(msg: string): Error {
+    return new Error(/not seen within/.test(msg) ? 'Battery not seen during scan' : msg);
 }

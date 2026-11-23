@@ -35,6 +35,8 @@ export declare class GatewayBle implements BatteryBle {
     /** Do not start new connects; the client's destroy() closes open connections. */
     stop(): Promise<void>;
     private readOne;
+    private connect;
+    private gattConnect;
     private setAlive;
 }
 export {};
