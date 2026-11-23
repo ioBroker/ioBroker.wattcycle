@@ -225,6 +225,8 @@
     ]
   },
   "native": {
+    "source": "direct",
+    "gatewayInstance": "ble-gateway.0",
     "hciDevice": 0,
     "pollInterval": 60000,
     "perBatteryGapMs": 1000,

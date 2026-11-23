@@ -24,9 +24,9 @@ const DISCONNECT_TIMEOUT_MS = 5000;
 const STOP_SCAN_TIMEOUT_MS = 3000;
 // Upper bound for an entire readBattery call. Belt-and-suspenders watchdog —
 // even if a noble call hangs forever, the polling loop will move on.
-const READ_BATTERY_BUDGET_MS = 60000;
+export const READ_BATTERY_BUDGET_MS = 60000;
 
-function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
+export function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
         const t = setTimeout(() => reject(new Error(msg)), ms);
         p.then(
@@ -75,11 +75,34 @@ export interface ScanResult {
     rssi: number;
 }
 
-interface MinimalLogger {
+export interface MinimalLogger {
     info(msg: string): void;
     warn(msg: string): void;
     error(msg: string): void;
     debug(msg: string): void;
+}
+
+/**
+ * The few GATT operations the TDT protocol needs on a connected battery.
+ * Implemented over noble directly, or over the ble-gateway adapter.
+ */
+export interface GattLink {
+    hasCharacteristic(shortUuid: string): boolean;
+    subscribe(shortUuid: string, onData: (data: Buffer) => void): Promise<void>;
+    write(shortUuid: string, data: Buffer, withoutResponse: boolean): Promise<void>;
+}
+
+/** What the adapter needs from a BLE transport — own controller (noble) or ble-gateway. */
+export interface BatteryBle {
+    /** For log messages, e.g. "hci1" or "ble-gateway.0". */
+    describe(): string;
+    waitPoweredOn(timeoutMs?: number): Promise<void>;
+    isPoweredOn(): boolean;
+    getPowerState(): string;
+    isBusy(): boolean;
+    scan(timeoutMs?: number): Promise<ScanResult[]>;
+    readBatteries(macs: string[]): Promise<Map<string, BatteryReadResult | Error>>;
+    stop(): Promise<void>;
 }
 
 function modbusCrc16(buf: Buffer): number {
@@ -234,14 +257,93 @@ class FrameAssembler {
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
-export class WattCycleBle {
+/**
+ * Read product info and analog values from a connected battery (TDT protocol):
+ * subscribe to notifications on fff1, authenticate on fffa, then request each
+ * data point on fff2 and collect the answer frame from the notifications.
+ * Transport-independent — the caller connects before and disconnects after.
+ */
+export async function readLink(link: GattLink, mac: string, log: MinimalLogger): Promise<BatteryReadResult> {
+    if (
+        !link.hasCharacteristic(UUID_WRITE) ||
+        !link.hasCharacteristic(UUID_NOTIFY) ||
+        !link.hasCharacteristic(UUID_AUTH)
+    ) {
+        throw new Error('Required characteristics (fff1/fff2/fffa) missing');
+    }
+
+    const asm = new FrameAssembler();
+    await withTimeout(
+        link.subscribe(UUID_NOTIFY, data => asm.feed(data)),
+        SUBSCRIBE_TIMEOUT_MS,
+        `Subscribe timeout for ${mac}`,
+    );
+
+    await withTimeout(link.write(UUID_AUTH, AUTH_KEY, false), WRITE_TIMEOUT_MS, `Auth write timeout for ${mac}`);
+    await sleep(300);
+
+    const result: BatteryReadResult = {};
+    for (const [name, dp] of [
+        ['product', DP_PRODUCT],
+        ['analog', DP_ANALOG],
+    ] as [string, number][]) {
+        const wait = asm.waitFor();
+        const cmd = buildReadFrame(dp);
+        await withTimeout(
+            link.write(UUID_WRITE, cmd, true),
+            WRITE_TIMEOUT_MS,
+            `DP 0x${dp.toString(16)} write timeout for ${mac}`,
+        );
+        const frame = await Promise.race([wait, sleep(FRAME_TIMEOUT_MS).then(() => null)]);
+        if (!frame) {
+            log.warn(`Timeout reading DP 0x${dp.toString(16)} from ${mac}`);
+            continue;
+        }
+        const payload = parseFrame(frame);
+        if (!payload) {
+            log.warn(`Invalid frame from ${mac} for DP 0x${dp.toString(16)}`);
+            continue;
+        }
+        if (name === 'product') {
+            result.product = parseProduct(payload);
+        } else {
+            result.analog = parseAnalog(payload);
+        }
+    }
+    return result;
+}
+
+// GattLink over the characteristics noble discovered on a connected peripheral.
+function nobleLink(characteristics: any[]): GattLink {
+    const find = (short: string): any => characteristics.find((c: any) => uuidMatches(c.uuid, short));
+    return {
+        hasCharacteristic: short => !!find(short),
+        subscribe: async (short, onData) => {
+            const ch = find(short);
+            ch.on('data', (data: Buffer) => onData(data));
+            await Promise.resolve(ch.subscribeAsync());
+        },
+        write: async (short, data, withoutResponse) => {
+            await Promise.resolve(find(short).writeAsync(data, withoutResponse));
+        },
+    };
+}
+
+/** Direct transport: this adapter owns the Bluetooth controller via noble. */
+export class WattCycleBle implements BatteryBle {
     private readonly noble: any;
     private readonly log: MinimalLogger;
+    private readonly hciId: number;
     private busy = false;
 
-    public constructor(noble: any, log: MinimalLogger) {
+    public constructor(noble: any, log: MinimalLogger, hciId = -1) {
         this.noble = noble;
         this.log = log;
+        this.hciId = hciId;
+    }
+
+    public describe(): string {
+        return this.hciId >= 0 ? `hci${this.hciId}` : 'own controller';
     }
 
     public async waitPoweredOn(timeoutMs = 10000): Promise<void> {
@@ -471,58 +573,7 @@ export class WattCycleBle {
                 DISCOVER_SERVICES_TIMEOUT_MS,
                 `Service discovery timeout for ${mac}`,
             );
-            const findChar = (short: string): any => characteristics.find((c: any) => uuidMatches(c.uuid, short));
-            const writeChar = findChar(UUID_WRITE);
-            const notifyChar = findChar(UUID_NOTIFY);
-            const authChar = findChar(UUID_AUTH);
-            if (!writeChar || !notifyChar || !authChar) {
-                throw new Error('Required characteristics (fff1/fff2/fffa) missing');
-            }
-
-            const asm = new FrameAssembler();
-            notifyChar.on('data', (data: Buffer) => asm.feed(data));
-            await withTimeout(
-                Promise.resolve(notifyChar.subscribeAsync()),
-                SUBSCRIBE_TIMEOUT_MS,
-                `Subscribe timeout for ${mac}`,
-            );
-
-            await withTimeout(
-                Promise.resolve(authChar.writeAsync(AUTH_KEY, false)),
-                WRITE_TIMEOUT_MS,
-                `Auth write timeout for ${mac}`,
-            );
-            await sleep(300);
-
-            const result: BatteryReadResult = {};
-            for (const [name, dp] of [
-                ['product', DP_PRODUCT],
-                ['analog', DP_ANALOG],
-            ] as [string, number][]) {
-                const wait = asm.waitFor();
-                const cmd = buildReadFrame(dp);
-                await withTimeout(
-                    Promise.resolve(writeChar.writeAsync(cmd, true)),
-                    WRITE_TIMEOUT_MS,
-                    `DP 0x${dp.toString(16)} write timeout for ${mac}`,
-                );
-                const frame = await Promise.race([wait, sleep(FRAME_TIMEOUT_MS).then(() => null)]);
-                if (!frame) {
-                    this.log.warn(`Timeout reading DP 0x${dp.toString(16)} from ${mac}`);
-                    continue;
-                }
-                const payload = parseFrame(frame);
-                if (!payload) {
-                    this.log.warn(`Invalid frame from ${mac} for DP 0x${dp.toString(16)}`);
-                    continue;
-                }
-                if (name === 'product') {
-                    result.product = parseProduct(payload);
-                } else {
-                    result.analog = parseAnalog(payload);
-                }
-            }
-            return result;
+            return await readLink(nobleLink(characteristics), mac, this.log);
         } finally {
             try {
                 await withTimeout(

@@ -51,7 +51,13 @@ The tab **Device manager** in the instance settings (or the device manager of ad
 ## Configuration
 
 Open the admin UI and on the **Main settings** tab choose:
-- **Bluetooth adapter (hciX)** — the HCI device id (`0` = `hci0`).
+- **BLE source** — *Direct (own controller)*: the adapter opens a Bluetooth controller itself.
+  *Via ble-gateway*: the batteries are read through the
+  [ble-gateway](https://github.com/ioBroker/ioBroker.ble-gateway) adapter, which owns the
+  controller and shares it with other BLE adapters (e.g. mopeka). Only one program can use a
+  controller at a time, so use the gateway when several BLE adapters run on the same host.
+- **Bluetooth adapter** — the controller, selected by its MAC address (direct mode only).
+- **BLE gateway instance** — e.g. `ble-gateway.0` (gateway mode only).
 - **Polling interval (ms)** — interval between full poll cycles.
 - **Gap between batteries (ms)** — pause between consecutive battery reads in one cycle.
 - **Scan duration (ms)** — how long the BLE scan runs.
@@ -130,6 +136,8 @@ sendTo('wattcycle.0', 'scan', { duration: 8000 }, res => console.log(res.devices
 -->
 
 ### **WORK IN PROGRESS**
+* (@GermanBluefox) New option **BLE source**: the batteries can be read through the ble-gateway adapter, so wattcycle can share one Bluetooth controller with other BLE adapters
+* (@GermanBluefox) Fixed: the Bluetooth adapter configured by MAC was sometimes not found (HCI sockets were closed twice)
 * (@GermanBluefox) Added the short form of the web component manifests (tag, name, icon, size) to `common.webComponents`, so that hosts like Aura can list the components before the adapter is installed; the build writes it with `iob-web-components sync-io-package`
 
 ### 2.1.0 (2026-11-08)

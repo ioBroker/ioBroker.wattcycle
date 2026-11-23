@@ -2,7 +2,9 @@
 // WattCycle / XDZN BLE battery reader (TDT protocol).
 // JS-Port von wattcycle.py mit @stoprocent/noble.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.WattCycleBle = void 0;
+exports.WattCycleBle = exports.READ_BATTERY_BUDGET_MS = void 0;
+exports.withTimeout = withTimeout;
+exports.readLink = readLink;
 const FRAME_HEAD_TX = 0x1e;
 const FRAME_HEAD_RX = 0x7e;
 const FRAME_TAIL = 0x0d;
@@ -22,7 +24,7 @@ const DISCONNECT_TIMEOUT_MS = 5000;
 const STOP_SCAN_TIMEOUT_MS = 3000;
 // Upper bound for an entire readBattery call. Belt-and-suspenders watchdog —
 // even if a noble call hangs forever, the polling loop will move on.
-const READ_BATTERY_BUDGET_MS = 60000;
+exports.READ_BATTERY_BUDGET_MS = 60000;
 function withTimeout(p, ms, msg) {
     return new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error(msg)), ms);
@@ -175,13 +177,77 @@ class FrameAssembler {
     }
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+/**
+ * Read product info and analog values from a connected battery (TDT protocol):
+ * subscribe to notifications on fff1, authenticate on fffa, then request each
+ * data point on fff2 and collect the answer frame from the notifications.
+ * Transport-independent — the caller connects before and disconnects after.
+ */
+async function readLink(link, mac, log) {
+    if (!link.hasCharacteristic(UUID_WRITE) ||
+        !link.hasCharacteristic(UUID_NOTIFY) ||
+        !link.hasCharacteristic(UUID_AUTH)) {
+        throw new Error('Required characteristics (fff1/fff2/fffa) missing');
+    }
+    const asm = new FrameAssembler();
+    await withTimeout(link.subscribe(UUID_NOTIFY, data => asm.feed(data)), SUBSCRIBE_TIMEOUT_MS, `Subscribe timeout for ${mac}`);
+    await withTimeout(link.write(UUID_AUTH, AUTH_KEY, false), WRITE_TIMEOUT_MS, `Auth write timeout for ${mac}`);
+    await sleep(300);
+    const result = {};
+    for (const [name, dp] of [
+        ['product', DP_PRODUCT],
+        ['analog', DP_ANALOG],
+    ]) {
+        const wait = asm.waitFor();
+        const cmd = buildReadFrame(dp);
+        await withTimeout(link.write(UUID_WRITE, cmd, true), WRITE_TIMEOUT_MS, `DP 0x${dp.toString(16)} write timeout for ${mac}`);
+        const frame = await Promise.race([wait, sleep(FRAME_TIMEOUT_MS).then(() => null)]);
+        if (!frame) {
+            log.warn(`Timeout reading DP 0x${dp.toString(16)} from ${mac}`);
+            continue;
+        }
+        const payload = parseFrame(frame);
+        if (!payload) {
+            log.warn(`Invalid frame from ${mac} for DP 0x${dp.toString(16)}`);
+            continue;
+        }
+        if (name === 'product') {
+            result.product = parseProduct(payload);
+        }
+        else {
+            result.analog = parseAnalog(payload);
+        }
+    }
+    return result;
+}
+// GattLink over the characteristics noble discovered on a connected peripheral.
+function nobleLink(characteristics) {
+    const find = (short) => characteristics.find((c) => uuidMatches(c.uuid, short));
+    return {
+        hasCharacteristic: short => !!find(short),
+        subscribe: async (short, onData) => {
+            const ch = find(short);
+            ch.on('data', (data) => onData(data));
+            await Promise.resolve(ch.subscribeAsync());
+        },
+        write: async (short, data, withoutResponse) => {
+            await Promise.resolve(find(short).writeAsync(data, withoutResponse));
+        },
+    };
+}
+/** Direct transport: this adapter owns the Bluetooth controller via noble. */
 class WattCycleBle {
     noble;
     log;
+    hciId;
     busy = false;
-    constructor(noble, log) {
+    constructor(noble, log, hciId = -1) {
         this.noble = noble;
         this.log = log;
+        this.hciId = hciId;
+    }
+    describe() {
+        return this.hciId >= 0 ? `hci${this.hciId}` : 'own controller';
     }
     async waitPoweredOn(timeoutMs = 10000) {
         if (typeof this.noble?.on !== 'function') {
@@ -382,7 +448,7 @@ class WattCycleBle {
                     continue;
                 }
                 try {
-                    const data = await withTimeout(this.readPeripheral(peripheral, mac), READ_BATTERY_BUDGET_MS, `readBattery budget exceeded for ${mac}`);
+                    const data = await withTimeout(this.readPeripheral(peripheral, mac), exports.READ_BATTERY_BUDGET_MS, `readBattery budget exceeded for ${mac}`);
                     results.set(mac, data);
                 }
                 catch (e) {
@@ -400,44 +466,7 @@ class WattCycleBle {
         await withTimeout(Promise.resolve(peripheral.connectAsync()), CONNECT_TIMEOUT_MS, `Connect timeout for ${mac}`);
         try {
             const { characteristics } = await withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), DISCOVER_SERVICES_TIMEOUT_MS, `Service discovery timeout for ${mac}`);
-            const findChar = (short) => characteristics.find((c) => uuidMatches(c.uuid, short));
-            const writeChar = findChar(UUID_WRITE);
-            const notifyChar = findChar(UUID_NOTIFY);
-            const authChar = findChar(UUID_AUTH);
-            if (!writeChar || !notifyChar || !authChar) {
-                throw new Error('Required characteristics (fff1/fff2/fffa) missing');
-            }
-            const asm = new FrameAssembler();
-            notifyChar.on('data', (data) => asm.feed(data));
-            await withTimeout(Promise.resolve(notifyChar.subscribeAsync()), SUBSCRIBE_TIMEOUT_MS, `Subscribe timeout for ${mac}`);
-            await withTimeout(Promise.resolve(authChar.writeAsync(AUTH_KEY, false)), WRITE_TIMEOUT_MS, `Auth write timeout for ${mac}`);
-            await sleep(300);
-            const result = {};
-            for (const [name, dp] of [
-                ['product', DP_PRODUCT],
-                ['analog', DP_ANALOG],
-            ]) {
-                const wait = asm.waitFor();
-                const cmd = buildReadFrame(dp);
-                await withTimeout(Promise.resolve(writeChar.writeAsync(cmd, true)), WRITE_TIMEOUT_MS, `DP 0x${dp.toString(16)} write timeout for ${mac}`);
-                const frame = await Promise.race([wait, sleep(FRAME_TIMEOUT_MS).then(() => null)]);
-                if (!frame) {
-                    this.log.warn(`Timeout reading DP 0x${dp.toString(16)} from ${mac}`);
-                    continue;
-                }
-                const payload = parseFrame(frame);
-                if (!payload) {
-                    this.log.warn(`Invalid frame from ${mac} for DP 0x${dp.toString(16)}`);
-                    continue;
-                }
-                if (name === 'product') {
-                    result.product = parseProduct(payload);
-                }
-                else {
-                    result.analog = parseAnalog(payload);
-                }
-            }
-            return result;
+            return await readLink(nobleLink(characteristics), mac, this.log);
         }
         finally {
             try {

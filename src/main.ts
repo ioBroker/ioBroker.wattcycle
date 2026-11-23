@@ -4,10 +4,14 @@ import type { BatteryEntry, WattCycleAdapterConfig } from './types';
 import {
     WattCycleBle,
     type BatteryAnalog,
+    type BatteryBle,
     type BatteryProduct,
     type BatteryReadResult,
+    type MinimalLogger,
     type ScanResult,
 } from './lib/battery';
+import { BleGatewayClient } from './lib/ble-gateway-client';
+import { GatewayBle } from './lib/gateway-ble';
 import { readHciInfos } from './lib/hci-info';
 import { WattCycleDeviceManagement } from './lib/DeviceManagement';
 
@@ -69,9 +73,20 @@ async function readHciAdapters(): Promise<HciAdapterEntry[]> {
 async function resolveHciId(value: number | string | undefined): Promise<number> {
     if (typeof value === 'string' && MAC_RE.test(value.trim())) {
         const wanted = value.trim().toUpperCase();
-        const adapters = await readHciAdapters();
-        const match = adapters.find(a => a.address === wanted);
-        return match ? match.id : -1;
+        // The HCI probe can come back empty on a transient failure (no
+        // Command Complete within the timeout); the sysfs fallback then has no
+        // MACs on recent kernels. Probe once more before giving up.
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const adapters = await readHciAdapters();
+            const match = adapters.find(a => a.address === wanted);
+            if (match) {
+                return match.id;
+            }
+            if (attempt === 0) {
+                await new Promise(r => setTimeout(r, 300));
+            }
+        }
+        return -1;
     }
     const n = parseInt(value as string, 10);
     return Number.isFinite(n) && n >= 0 ? n : 0;
@@ -380,9 +395,13 @@ function matchesPrefix(name: string, prefixes: string[]): boolean {
 class WattcycleAdapter extends Adapter {
     declare public config: WattCycleAdapterConfig;
 
-    private ble: WattCycleBle | null = null;
+    private ble: BatteryBle | null = null;
     private noble: any = null;
     private currentHci = -1;
+    // Gateway mode only: the ble-gateway adapter owns the controller.
+    private gatewayClient: BleGatewayClient | null = null;
+    private gatewayBle: GatewayBle | null = null;
+    private gatewayDownLogged = false;
     private pollTimer: NodeJS.Timeout | null = null;
     private polling = false;
     private stopping = false;
@@ -400,8 +419,54 @@ class WattcycleAdapter extends Adapter {
             name: 'wattcycle',
             unload: cb => this.onUnload(cb),
             message: obj => this.onAdapterMessage(obj),
+            stateChange: (id, state) => this.onGatewayStateChange(id, state),
             ready: () => this.onReady(),
         });
+    }
+
+    private isGatewayMode(): boolean {
+        return this.config.source === 'gateway';
+    }
+
+    private get bleLog(): MinimalLogger {
+        return {
+            info: m => this.log.info(m),
+            warn: m => this.log.warn(m),
+            error: m => this.log.error(m),
+            debug: m => this.log.debug(m),
+        };
+    }
+
+    // Gateway mode: connect to the ble-gateway adapter instead of opening a controller.
+    private async setupGateway(): Promise<void> {
+        const gateway = (this.config.gatewayInstance || '').trim() || 'ble-gateway.0';
+        this.gatewayClient = new BleGatewayClient(this, gateway);
+        this.gatewayBle = new GatewayBle(this.gatewayClient, this, gateway, this.bleLog);
+        await this.gatewayBle.init();
+        this.ble = this.gatewayBle;
+        if (this.gatewayBle.isPoweredOn()) {
+            this.log.info(`Using Bluetooth through ${gateway}`);
+        } else {
+            this.log.warn(`Using Bluetooth through ${gateway}, but it is not running — waiting for it`);
+            this.gatewayDownLogged = true;
+        }
+        await this.setStateAsync('info.connection', this.gatewayBle.isPoweredOn(), true);
+    }
+
+    private onGatewayStateChange(id: string, state: ioBroker.State | null | undefined): void {
+        this.gatewayClient?.handleStateChange(id, state);
+        if (!this.gatewayBle?.handleStateChange(id, state) || this.stopping) {
+            return;
+        }
+        const running = this.gatewayBle.isPoweredOn();
+        if (running) {
+            this.log.info(`${this.gatewayBle.describe()} is running again`);
+            this.gatewayDownLogged = false;
+        } else {
+            this.log.warn(`${this.gatewayBle.describe()} stopped — batteries cannot be read until it is back`);
+            this.gatewayDownLogged = true;
+        }
+        void this.setStateAsync('info.connection', running, true);
     }
 
     private onUnload(cb: () => void): void {
@@ -418,11 +483,12 @@ class WattcycleAdapter extends Adapter {
                 // ignore
             }
         };
-        if (this.ble) {
-            void this.ble.stop().finally(finish);
-        } else {
-            finish();
-        }
+        // In gateway mode destroy() makes the gateway drop our GATT connections.
+        const stopBle = Promise.all([
+            this.ble ? this.ble.stop() : Promise.resolve(),
+            this.gatewayClient ? this.gatewayClient.destroy() : Promise.resolve(),
+        ]);
+        void stopBle.catch(() => undefined).finally(finish);
     }
 
     private async onReady(): Promise<void> {
@@ -430,35 +496,39 @@ class WattcycleAdapter extends Adapter {
         // the Bluetooth controller is not (yet) usable.
         this.deviceManagement = new WattCycleDeviceManagement(this);
 
-        if (process.platform !== 'linux' && process.platform !== 'darwin') {
-            this.log.error(
-                `This adapter requires Linux (BlueZ) or macOS. Current platform: ${process.platform}. Stopping.`,
-            );
-            await this.setStateAsync('info.connection', false, true);
-            if (typeof this.terminate === 'function') {
-                this.terminate('Unsupported platform', 11);
+        if (this.isGatewayMode()) {
+            await this.setupGateway();
+        } else {
+            if (process.platform !== 'linux' && process.platform !== 'darwin') {
+                this.log.error(
+                    `This adapter requires Linux (BlueZ) or macOS. Current platform: ${process.platform}. Stopping.`,
+                );
+                await this.setStateAsync('info.connection', false, true);
+                if (typeof this.terminate === 'function') {
+                    this.terminate('Unsupported platform', 11);
+                }
+                return;
             }
-            return;
-        }
 
-        const hci = await resolveHciId(this.config.hciDevice);
-        if (hci < 0) {
-            const adapters = await readHciAdapters();
-            this.log.error(
-                `Configured Bluetooth controller MAC ${String(this.config.hciDevice)} is not present. ` +
-                    `Available: ${adapters.map(a => `hci${a.id}=${a.address || '?'}`).join(', ') || 'none'}`,
-            );
-            await this.setStateAsync('info.connection', false, true);
-            return;
-        }
+            const hci = await resolveHciId(this.config.hciDevice);
+            if (hci < 0) {
+                const adapters = await readHciAdapters();
+                this.log.error(
+                    `Configured Bluetooth controller MAC ${String(this.config.hciDevice)} is not present. ` +
+                        `Available: ${adapters.map(a => `hci${a.id}=${a.address || '?'}`).join(', ') || 'none'}`,
+                );
+                await this.setStateAsync('info.connection', false, true);
+                return;
+            }
 
-        try {
-            await this.setupBle(hci);
-            await this.setStateAsync('info.connection', true, true);
-        } catch (e) {
-            this.log.error(`Bluetooth not ready: ${(e as Error).message}`);
-            await this.setStateAsync('info.connection', false, true);
-            return;
+            try {
+                await this.setupBle(hci);
+                await this.setStateAsync('info.connection', true, true);
+            } catch (e) {
+                this.log.error(`Bluetooth not ready: ${(e as Error).message}`);
+                await this.setStateAsync('info.connection', false, true);
+                return;
+            }
         }
 
         const batteries = Array.isArray(this.config.batteries) ? this.config.batteries : [];
@@ -507,12 +577,7 @@ class WattcycleAdapter extends Adapter {
         }
         this.currentHci = hciId;
 
-        this.ble = new WattCycleBle(this.noble, {
-            info: m => this.log.info(m),
-            warn: m => this.log.warn(m),
-            error: m => this.log.error(m),
-            debug: m => this.log.debug(m),
-        });
+        this.ble = new WattCycleBle(this.noble, this.bleLog, hciId);
 
         this.log.debug(`setupBle: waiting for poweredOn (current state="${this.ble.getPowerState()}")`);
         await this.ble.waitPoweredOn(15000);
@@ -547,12 +612,21 @@ class WattcycleAdapter extends Adapter {
             b => b && b.mac && b.enabled !== false,
         );
         try {
+            // Gateway mode: a stopped gateway is not fixed by restarting us —
+            // skip the round and try again at the next interval.
+            if (this.gatewayBle && !this.gatewayBle.isPoweredOn()) {
+                if (!this.gatewayDownLogged) {
+                    this.log.warn(`${this.gatewayBle.describe()} is not running — skipping this poll round`);
+                    this.gatewayDownLogged = true;
+                }
+                return;
+            }
             // Recover from a stuck/poweredOff HCI controller. The @stoprocent/noble
             // HCI binding holds native socket state that cannot be reset cleanly
             // in-process — re-requiring the module after a cache purge yields a
             // broken instance. The only reliable cure is a process restart, so
             // exit and let js-controller bring us back up with a fresh BLE stack.
-            if (!this.ble.isPoweredOn()) {
+            if (!this.gatewayBle && !this.ble.isPoweredOn()) {
                 const state = this.ble.getPowerState();
                 this.log.error(
                     `Bluetooth controller hci${this.currentHci} is "${state}". ` +
@@ -855,7 +929,8 @@ class WattcycleAdapter extends Adapter {
         if (this.polling) {
             throw new Error('Adapter is currently polling, please retry in a moment');
         }
-        if (targetHci !== this.currentHci) {
+        // In gateway mode the gateway's controller is used, a requested hciX does not apply.
+        if (!this.gatewayBle && targetHci !== this.currentHci) {
             this.log.info(`Switching scan to hci${targetHci} (was hci${this.currentHci})`);
             await this.setupBle(targetHci);
         }
@@ -863,7 +938,7 @@ class WattcycleAdapter extends Adapter {
             throw new Error('BLE not initialized');
         }
         this.log.info(
-            `Scanning on hci${this.currentHci} for ${ms} ms${prefixes.length ? ` (filter: ${prefixes.join(', ')})` : ''}...`,
+            `Scanning via ${this.ble.describe()} for ${ms} ms${prefixes.length ? ` (filter: ${prefixes.join(', ')})` : ''}...`,
         );
         const raw: ScanResult[] = await this.ble.scan(ms);
         const list = raw.filter(d => matchesPrefix(d.localName, prefixes));
@@ -1017,6 +1092,10 @@ class WattcycleAdapter extends Adapter {
         if (!obj?.command || obj.command.startsWith('dm:')) {
             return;
         }
+        // Notifications and link losses pushed by the ble-gateway
+        if (this.gatewayClient?.handleMessage(obj)) {
+            return;
+        }
         switch (obj.command) {
             case 'scan': {
                 const msg =
@@ -1030,7 +1109,7 @@ class WattcycleAdapter extends Adapter {
                     parseInt(this.config.scanDurationMs as string, 10) ||
                     8000;
                 const targetHci =
-                    msg.hciDevice !== undefined && msg.hciDevice !== ''
+                    !this.isGatewayMode() && msg.hciDevice !== undefined && msg.hciDevice !== ''
                         ? await resolveHciId(msg.hciDevice)
                         : this.currentHci;
                 if (targetHci < 0) {
