@@ -1,4 +1,8 @@
 # Older changes
+## 2.0.1 (2026-10-14)
+* (@GermanBluefox) Restored the supported platforms (Linux and macOS) in package.json
+* (@GermanBluefox) Added dependabot updates for the GUI parts
+
 ## 2.0.0 (2026-10-14)
 * (@GermanBluefox) Added device manager support
 * (@GermanBluefox) Added a battery tile for the devices app

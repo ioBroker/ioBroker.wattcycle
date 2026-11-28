@@ -134,8 +134,7 @@ sendTo('wattcycle.0', 'scan', { duration: 8000 }, res => console.log(res.devices
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
-
-### **WORK IN PROGRESS**
+### 2.2.0 (2026-11-28)
 * (@GermanBluefox) The Bluetooth controller is registered as used with js-controller 8, so other adapters (e.g. bluetooth-player) leave it alone. Controllers that other instances use are marked in the list and give a warning
 * (@GermanBluefox) New option **BLE source**: the batteries can be read through the ble-gateway adapter, so wattcycle can share one Bluetooth controller with other BLE adapters. A connect that fails while the link is being set up is retried once right away
 * (@GermanBluefox) Fixed: the Bluetooth adapter configured by MAC was sometimes not found (HCI sockets were closed twice)
@@ -155,10 +154,6 @@ sendTo('wattcycle.0', 'scan', { duration: 8000 }, res => console.log(res.devices
 * (@GermanBluefox) Fixed the missing translations of the widget set, the widget name and the help in vis-2
 * (@GermanBluefox) Replaced the wrong telegram context in the Copilot instructions and stopped the template check from creating duplicate issues (#70)
 * (@GermanBluefox) Updated packages
-
-### 2.0.1 (2026-10-14)
-* (@GermanBluefox) Restored the supported platforms (Linux and macOS) in package.json
-* (@GermanBluefox) Added dependabot updates for the GUI parts
 
 [Older changelogs can be found there](CHANGELOG_OLD.md)
 
