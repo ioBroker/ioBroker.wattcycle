@@ -7,6 +7,7 @@ const ble_gateway_client_1 = require("./lib/ble-gateway-client");
 const gateway_ble_1 = require("./lib/gateway-ble");
 const hci_info_1 = require("./lib/hci-info");
 const DeviceManagement_1 = require("./lib/DeviceManagement");
+const used_resources_1 = require("./lib/used-resources");
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 function readSysFile(path) {
     try {
@@ -501,6 +502,7 @@ class WattcycleAdapter extends adapter_core_1.Adapter {
             this.log.debug('setupBle: fallback noble binding created');
         }
         this.currentHci = hciId;
+        void (0, used_resources_1.claimBluetoothController)(this, hciId);
         this.ble = new battery_1.WattCycleBle(this.noble, this.bleLog, hciId);
         this.log.debug(`setupBle: waiting for poweredOn (current state="${this.ble.getPowerState()}")`);
         await this.ble.waitPoweredOn(15000);
@@ -957,6 +959,9 @@ class WattcycleAdapter extends adapter_core_1.Adapter {
                         { value: 1, label: 'hci1' },
                     ];
                 }
+                // controllers other instances announced (js-controller 8) stay visible, but are marked
+                const users = await (0, used_resources_1.bluetoothControllerUsers)(this);
+                adapters = adapters.map(a => ({ ...a, label: `${a.label}${(0, used_resources_1.usedBySuffix)(users, a.label)}` }));
                 if (obj.callback) {
                     this.sendTo(obj.from, obj.command, adapters, obj.callback);
                 }

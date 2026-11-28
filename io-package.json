@@ -150,6 +150,7 @@
     },
     "compact": false,
     "messagebox": true,
+    "declareUsedResources": true,
     "supportedMessages": {
       "deviceManager": true
     },

@@ -14,6 +14,7 @@ import { BleGatewayClient } from './lib/ble-gateway-client';
 import { GatewayBle } from './lib/gateway-ble';
 import { readHciInfos } from './lib/hci-info';
 import { WattCycleDeviceManagement } from './lib/DeviceManagement';
+import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
 interface HciAdapterInfo {
     value: number | string;
@@ -576,6 +577,7 @@ class WattcycleAdapter extends Adapter {
             this.log.debug('setupBle: fallback noble binding created');
         }
         this.currentHci = hciId;
+        void claimBluetoothController(this, hciId);
 
         this.ble = new WattCycleBle(this.noble, this.bleLog, hciId);
 
@@ -1175,6 +1177,9 @@ class WattcycleAdapter extends Adapter {
                         { value: 1, label: 'hci1' },
                     ];
                 }
+                // controllers other instances announced (js-controller 8) stay visible, but are marked
+                const users = await bluetoothControllerUsers(this);
+                adapters = adapters.map(a => ({ ...a, label: `${a.label}${usedBySuffix(users, a.label)}` }));
                 if (obj.callback) {
                     this.sendTo(obj.from, obj.command, adapters, obj.callback);
                 }
